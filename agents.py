@@ -10,17 +10,30 @@ from google.genai import types
 
 from tools import distance_from_college, estimate_monthly_budget, find_nearby_places
 
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-flash-lite-latest")
 # Retry temporary "rate limited" (429) and "overloaded" (503) responses with backoff.
-LLM = Gemini(model=MODEL, retry_options=types.HttpRetryOptions(
-    attempts=4, initial_delay=2, http_status_codes=[429, 503]))
+RETRY = types.HttpRetryOptions(attempts=4, initial_delay=2, http_status_codes=[429, 503])
+LLM = Gemini(model=MODEL, retry_options=RETRY)
+FALLBACK_LLM = Gemini(model=FALLBACK_MODEL, retry_options=RETRY)
 
 
-def report_model_error(callback_context, llm_request, error: Exception) -> LlmResponse:
-    """If a specialist's model call fails (e.g. quota), return an honest message to the
-    root instead of crashing the whole turn, so other specialists' results still arrive."""
+async def handle_model_error(callback_context, llm_request, error: Exception) -> LlmResponse:
+    """Called by ADK when an agent's model call still fails after retries.
+
+    First retry the same request once on FALLBACK_MODEL (Gemini models are sometimes
+    overloaded). If that fails too, return an honest message instead of raising, so the
+    turn never ends silently and the root can still use the other specialists' results.
+    """
+    if llm_request.model != FALLBACK_MODEL:
+        llm_request.model = FALLBACK_MODEL
+        try:
+            async for response in FALLBACK_LLM.generate_content_async(llm_request):
+                return response
+        except Exception as fallback_error:  # report the fallback's error below
+            error = fallback_error
     text = (f"{callback_context.agent_name} is unavailable right now "
-            f"({error.__class__.__name__}: {str(error)[:150]}). No results from this specialist.")
+            f"({error.__class__.__name__}: {str(error)[:150]}). Please try again in a minute.")
     return LlmResponse(content=types.Content(role="model", parts=[types.Part(text=text)]))
 
 
@@ -42,7 +55,7 @@ Rules:
 - Never invent names, prices or URLs. If nothing relevant is found, say so plainly.
 - Return at most 6 listings.""",
     tools=[google_search],
-    on_model_error_callback=report_model_error,
+    on_model_error_callback=handle_model_error,
 )
 
 locality_guide = Agent(
@@ -61,7 +74,7 @@ Rules:
 - Show the resolved address so the user can check the right place was matched.
 - Mention that OpenStreetMap coverage may be incomplete.""",
     tools=[find_nearby_places, distance_from_college],
-    on_model_error_callback=report_model_error,
+    on_model_error_callback=handle_model_error,
 )
 
 budget_planner = Agent(
@@ -78,7 +91,7 @@ Always use estimate_monthly_budget for arithmetic. Never calculate totals yourse
 - Report total, surplus or deficit, category shares and whether it is affordable,
   using the tool's numbers exactly. Label the result "Estimated".""",
     tools=[estimate_monthly_budget],
-    on_model_error_callback=report_model_error,
+    on_model_error_callback=handle_model_error,
 )
 
 root_agent = Agent(
@@ -115,4 +128,5 @@ Rules:
         AgentTool(locality_guide),
         AgentTool(budget_planner),
     ],
+    on_model_error_callback=handle_model_error,
 )

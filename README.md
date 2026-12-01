@@ -50,7 +50,8 @@ Run `adk web .` from the project folder (it loads `.env` from there).
 |---|---|
 | `GEMINI_API_KEY` | Gemini API key from https://aistudio.google.com/apikey (`GOOGLE_API_KEY` also works) |
 | `GOOGLE_GENAI_USE_VERTEXAI` | `FALSE` to use AI Studio rather than Vertex AI |
-| `GEMINI_MODEL` | Model for all agents. Default `gemini-3.1-flash-lite` (see section 9 for why) |
+| `GEMINI_MODEL` | Main model for all agents. Default `gemini-3.5-flash-lite` (see section 9 for why) |
+| `GEMINI_FALLBACK_MODEL` | Used automatically when the main model fails after retries (e.g. 503 overloaded). Default `gemini-flash-lite-latest` |
 
 `.env` is in `.gitignore`. Never commit a real key.
 
@@ -206,18 +207,26 @@ instead of guessing.
 - `AgentTool`: wraps an agent so another agent can call it like a function.
 - The three functions from `tools.py`.
 
-**`MODEL` and `LLM`**
-`MODEL` comes from the `GEMINI_MODEL` environment variable (default `gemini-3.1-flash-lite`).
-`LLM = Gemini(model=MODEL, retry_options=HttpRetryOptions(attempts=4, initial_delay=2, http_status_codes=[429, 503]))`
-retries rate-limit (429) and overload (503) responses with exponential backoff, which was needed on the
-free tier. All four agents share this one object.
+**`MODEL`, `FALLBACK_MODEL`, `RETRY`, `LLM`, `FALLBACK_LLM`**
+`MODEL` comes from `GEMINI_MODEL` (default `gemini-3.5-flash-lite`), and `FALLBACK_MODEL` from
+`GEMINI_FALLBACK_MODEL` (default `gemini-flash-lite-latest`). `RETRY = HttpRetryOptions(attempts=4,
+initial_delay=2, http_status_codes=[429, 503])` retries rate-limit (429) and overload (503) responses
+with exponential backoff. `LLM` (the main model) is shared by all four agents. `FALLBACK_LLM` is only
+used by the error handler.
 
-**`report_model_error(callback_context, llm_request, error)`**
-Attached to each specialist as `on_model_error_callback`. If a specialist's own Gemini call still fails
-after retries (for example, Google Search grounding quota exhausted), ADK calls this function instead
-of raising. It returns a normal model response saying "pg_finder is unavailable right now (…)". The
-root receives that as the specialist's tool result and carries on with the other specialists. Without
-it, one failed specialist would crash the whole turn.
+**`handle_model_error(callback_context, llm_request, error)`**
+Attached to **all four agents** as `on_model_error_callback`. ADK calls it when an agent's Gemini call
+still fails after the retries, instead of raising the error.
+1. It sends the same request once more to `FALLBACK_MODEL`, by setting `llm_request.model` and calling
+   `FALLBACK_LLM.generate_content_async`. If that works, its response is used as if nothing had happened.
+2. If the fallback fails too, it returns a normal model response: "<agent> is unavailable right now
+   (…). Please try again in a minute."
+
+Why it matters: during testing, Gemini models often returned **503 "high demand"** for minutes at a
+time. Without the callback on the root, `adk web` showed **no reply at all**: the error only went to
+the server log. Now the user always gets an answer. For a specialist, the "unavailable" text becomes
+its tool result, so the root still uses the other specialists' results (e.g. PG search fails because
+of grounding quota, but distance and budget still answer).
 
 **`pg_finder`**
 - `tools=[google_search]`: only the built-in search tool. Built-in Gemini tools such as search
@@ -485,14 +494,15 @@ context, and everything is forgotten when the app exits.
 | Nothing found in radius | `status: no_results` |
 | Unsupported category / radius out of range | `status: error` with valid options |
 | Negative budget value | `status: error`. The budget planner asks for a corrected value. |
-| A specialist's own model call fails (quota, overload) | `on_model_error_callback` turns it into an "X is unavailable" tool result, so the root still answers using the other specialists |
+| Any agent's model call fails after retries (quota, overload, 404) | `handle_model_error` retries once on `GEMINI_FALLBACK_MODEL`. If that also fails, it returns an "X is unavailable, try again in a minute" reply, so `adk web` never shows a silent, empty turn |
 | Any other unexpected error | Caught per message. The chat loop stays alive. |
 
 **Gemini model choice (tested 1 Dec 2026 on free-tier AI Studio keys)**
 - `gemini-2.5-flash` now returns `404 ... no longer available` for new keys, so it is not used.
-- `gemini-3.1-flash-lite` and `gemini-3.5-flash-lite` answered plain requests. The larger Flash
-  models (`gemini-3.5`–`3.8-flash`) were returning `503 high demand` during testing. The default is
-  `gemini-3.1-flash-lite`. Change `GEMINI_MODEL` to use another model.
+- In a 3-request probe at about 21:10 IST: `gemini-3.5-flash-lite` 3/3 ok, `gemini-flash-lite-latest` 3/3 ok,
+  `gemini-3.1-flash-lite` 2/3 (one 503), and `gemini-3.5-flash`, `gemini-flash-latest`, `gemini-3.8-flash`
+  0/3 (all 503). Hence the defaults are main = `gemini-3.5-flash-lite` and fallback = `gemini-flash-lite-latest`.
+  Availability changes over time, so re-check before a demo.
 - **Google Search grounding (needed by `pg_finder`) returned `429 RESOURCE_EXHAUSTED` on every current
   model with the free-tier key, while plain calls worked.** The free tier appears to have no grounding
   quota. To demo PG search, use a key whose project has billing enabled. Without it, `pg_finder`
@@ -553,6 +563,12 @@ Full app: `python main.py` or `adk web .`, then use the prompts in **section 3**
 - Negative rent (`-5000`) via `adk web` → **first run failed**: the root dropped the minus sign when delegating, and
   the user got a normal budget. Fixed by instructing the root to copy numbers exactly. Re-run: the
   request reached budget_planner unchanged, and the user was asked for a corrected positive rent. ✅
+- **`adk web` showed no reply to any prompt** (reported by the user, ~21:09): the server log showed
+  `503 UNAVAILABLE ... high demand` for `gemini-3.1-flash-lite` on the root's call, and ADK only logs root
+  errors. Fixed with the fallback model and an error callback on the root. Verified by forcing failures:
+  main model `gemini-2.5-flash` (404) → the fallback answered normally. Main and fallback both invalid →
+  the user saw "settlein_root is unavailable right now (…)". Re-tested in `adk web`: "what can you do for
+  me" got a full answer, and "find me the best pg for msrit" got "PG search tool is currently unavailable" (grounding quota). ✅
 - Terminal runner regression (`rent 7000, food 3000, transport 800, other 1200 on 12000`) → total 12,000, surplus 0, affordable. ✅
 - Missing API key → `Missing API key. Copy .env.example to .env and set GEMINI_API_KEY.` (exit 1) ✅
 - Invalid API key → `Gemini API error 400: API key not valid.` and the chat continued ✅
