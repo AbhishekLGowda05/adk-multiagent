@@ -95,7 +95,8 @@ You have three specialist tools:
 How to work:
 1. Decide which specialists the request needs (one, several, or none for a greeting).
 2. Call each one with a clear, self-contained request that includes the numbers and places
-   the user gave. Chain them when useful, e.g. ask locality_guide for distances to the
+   the user gave, copied exactly (keep minus signs and odd values; never correct or drop them,
+   the specialists validate inputs). Chain them when useful, e.g. ask locality_guide for distances to the
    areas pg_finder returned, or pass a listed rent to budget_planner.
 3. Combine their answers into one short, well-organised reply.
 

@@ -286,6 +286,14 @@ Full app: `python main.py` or `adk web .`, then try the demo prompts:
   Answer: ~1.5 km straight-line, total Rs 15,000 (stating the assumed Rs 1,500 "other"), surplus Rs 1,000, affordable. ✅
   That run also showed the model inventing an OSM link. Fixed by returning the real `osm_link` from
   `distance_from_college` and forbidding invented links in the instructions.
+- Scenario 4 (combined) via `adk web` → root called **pg_finder, locality_guide and budget_planner in parallel**
+  and merged them: Mathikere 0.76 km, Malleshwaram 3.19 km (OSM links identical to direct tool output),
+  budget total Rs 15,500 / surplus Rs 2,500 with defaults stated, and PG search reported as unavailable (grounding quota). ✅/⚠️
+- Invalid place (`Xyzzyqwe Nagar`) via `adk web` → "couldn't find ... in Bengaluru". ✅
+- Negative rent (`-5000`) via `adk web` → **first run failed**: the root dropped the minus sign when delegating, and
+  the user got a normal budget. Fixed by instructing the root to copy numbers exactly. Re-run: the
+  request reached budget_planner unchanged, and the user was asked for a corrected positive rent. ✅
+- Terminal runner regression (`rent 7000, food 3000, transport 800, other 1200 on 12000`) → total 12,000, surplus 0, affordable. ✅
 - Missing API key → `Missing API key. Copy .env.example to .env and set GEMINI_API_KEY.` (exit 1) ✅
 - Invalid API key → `Gemini API error 400: API key not valid.` and the chat continued ✅
 - Gemini 503/429 → retried, then a friendly message and the chat continued ✅
